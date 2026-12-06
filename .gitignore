@@ -1,0 +1,8 @@
+# Generated / local artifacts
+Thumbs.db
+Desktop.ini
+*.log
+
+# Unpacked browser builds are generated from the zips
+/browser/extension-chrome/
+/browser/extension-firefox/
