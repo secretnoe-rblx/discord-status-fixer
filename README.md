@@ -1,6 +1,6 @@
 # StatusFixer for Discord (Vencord)
 
-> 🇷🇺 Пошаговая инструкция по установке: **[GUIDE.ru.md](GUIDE.ru.md)**
+> 🇷🇺 Russian step-by-step installation guide: **[GUIDE.ru.md](GUIDE.ru.md)**
 
 Shows the application you are actually using as your Discord status.
 
