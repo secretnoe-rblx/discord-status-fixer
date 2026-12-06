@@ -2,13 +2,14 @@
 <#
     StatusFixer - shows the currently focused Windows app as your Discord status.
 
-    Installs Vencord, compiles the tiny native helper, adds the Vencord plugin,
-    builds everything and patches the Discord desktop app.
+    Installs Vencord, adds the Vencord plugin, builds it and patches the Discord
+    desktop app. The desktop plugin does not need a separate helper executable.
 #>
 
 param(
     [string]$InstallDir = "$env:LOCALAPPDATA\Vencord",
     [switch]$SkipDiscordPatch,
+    [switch]$InstallWebHelper,
     [switch]$NoPause
 )
 
@@ -152,7 +153,7 @@ function Install-Helper {
     New-Item -ItemType Directory -Force $bin | Out-Null
     $exe = Join-Path $bin "StatusFixerHelper.exe"
 
-    Say "Compiling the native helper"
+    Say "Compiling the web helper"
     $code = Run $csc @(
         "/nologo",
         "/target:exe",
@@ -167,7 +168,7 @@ function Install-Helper {
     if ($code -ne 0 -or -not (Test-Path $exe)) {
         Fail "Could not compile StatusFixerHelper.exe."
     }
-    Ok "Native helper compiled"
+    Ok "Web helper compiled"
 
     # Keep a copy in the roaming Vencord folder too, because Discord may use
     # %APPDATA%\Vencord as its data directory on some setups.
@@ -194,15 +195,15 @@ sh.Run "$exe", 0, False
     try {
         [System.IO.File]::WriteAllText($vbs, $content, (New-Object System.Text.UnicodeEncoding($false, $true)))
         Start-Process -FilePath "wscript.exe" -ArgumentList "`"$vbs`"" -WindowStyle Hidden
-        Ok "Helper autostart installed (also used by the Chrome version)"
+        Ok "Web helper autostart installed (Discord Web only)"
     } catch {
-        Warn "Could not install the helper autostart: $($_.Exception.Message)"
+        Warn "Could not install the web helper autostart: $($_.Exception.Message)"
     }
 }
 
 function Install-Plugin {
     $pluginSource = Join-Path $PSScriptRoot "plugins"
-    foreach ($file in @("statusFixer.tsx", "statusFixer.native.ts", "statusFixer.types.ts", "statusFixer.icons.ts")) {
+    foreach ($file in @("statusFixer.tsx", "statusFixer.native.ts", "statusFixer.types.ts", "statusFixer.icons.ts", "statusFixer.powershell.ts")) {
         if (-not (Test-Path (Join-Path $pluginSource $file))) {
             Fail "plugins\$file was not found next to install.ps1. Extract the whole archive."
         }
@@ -214,6 +215,7 @@ function Install-Plugin {
     Copy-Item (Join-Path $pluginSource "statusFixer.native.ts") (Join-Path $pluginDir "native.ts") -Force
     Copy-Item (Join-Path $pluginSource "statusFixer.types.ts") (Join-Path $pluginDir "types.ts") -Force
     Copy-Item (Join-Path $pluginSource "statusFixer.icons.ts") (Join-Path $pluginDir "icons.ts") -Force
+    Copy-Item (Join-Path $pluginSource "statusFixer.powershell.ts") (Join-Path $pluginDir "powershell.ts") -Force
     Ok "StatusFixer plugin installed"
 }
 
@@ -266,8 +268,15 @@ Say "Closing Discord"
 Get-Process Discord -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 3
 
-Install-Helper
-Install-HelperStartup
+if ($InstallWebHelper) {
+    Install-Helper
+    Install-HelperStartup
+} else {
+    Ok "Skipping StatusFixerHelper.exe (desktop detection now runs inside Discord)"
+    if (Get-Process StatusFixerHelper -ErrorAction SilentlyContinue) {
+        Warn "An old web helper is still running. It is only needed for Discord Web; stop it with browser\Stop-Helper.bat."
+    }
+}
 
 if ($SkipDiscordPatch) {
     Warn "Skipping the Discord patch (-SkipDiscordPatch)"
@@ -303,8 +312,12 @@ Write-Host "   - an app with its own Rich Presence (for example VS Code) wins wh
 Write-Host "   - background games no longer replace the app you are actually using" -ForegroundColor White
 Write-Host ""
 Write-Host "  Settings: Discord Settings -> Vencord -> Plugins -> StatusFixer" -ForegroundColor White
-Write-Host "  Helper:   $InstallDir\bin\StatusFixerHelper.exe" -ForegroundColor White
-Write-Host "  Browser:  browser\README.md (prebuilt Chrome/Edge/Firefox builds)" -ForegroundColor White
+if ($InstallWebHelper) {
+    Write-Host "  Web helper: $InstallDir\bin\StatusFixerHelper.exe (also used by the Chrome version)" -ForegroundColor White
+} else {
+    Write-Host "  Native detection: runs inside Discord, no separate helper or local server" -ForegroundColor White
+    Write-Host "  Browser helper:   run browser\Install-Helper.bat only if you use Discord Web" -ForegroundColor White
+}
 Write-Host ""
 Write-Host "  Important: keep Activity Status enabled in Discord, otherwise nobody can see the status." -ForegroundColor Yellow
 Write-Host "  If the status stops working after a Discord update, run Install.bat again." -ForegroundColor Yellow

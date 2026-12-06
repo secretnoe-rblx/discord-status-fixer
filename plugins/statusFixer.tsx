@@ -23,7 +23,7 @@ interface LocalActivityStore {
 }
 
 interface NativeHelpers {
-    ensureHelper(): Promise<{ ok: boolean; port?: number; error?: string; }>;
+    ensureHelper(): Promise<{ ok: boolean; error?: string; }>;
     getState(pids: number[]): Promise<HelperState>;
     getIconUrl(pid: number, allowUpload: boolean): Promise<string | null>;
     stopHelper(): Promise<void>;
@@ -694,9 +694,10 @@ async function poll() {
             try {
                 state = await native.getState(pids);
             } catch (firstError) {
+                if (settings.store.debug) logger.warn("Native detection request failed", firstError);
                 const status = await native.ensureHelper();
                 if (!status.ok) {
-                    warnMissingHelper(status.error ?? String(firstError));
+                    warnMissingHelper("built-in native detection did not start. Restart Discord or run Install.bat again.");
                     return;
                 }
                 state = await native.getState(pids);
@@ -786,10 +787,15 @@ export default definePlugin({
                 <Card>
                     <Heading>How it works</Heading>
                     <Paragraph>
-                        Every {pollInterval} seconds StatusFixer asks a small local helper
-                        which window is focused. If that app sends its own Rich Presence (for example VS Code
-                        with the Discord Presence extension), the app's presence is shown. Otherwise the
-                        focused app itself is shown.
+                        Every {pollInterval} seconds StatusFixer asks Windows which window is focused.
+                        If that app sends its own Rich Presence (for example VS Code with the Discord
+                        Presence extension), the app's presence is shown. Otherwise the focused app
+                        itself is shown.
+                    </Paragraph>
+                    <Paragraph>
+                        {IS_WEB
+                            ? "In the browser, a small local helper supplies the focused-window information and listens only on 127.0.0.1."
+                            : "Desktop detection runs inside Discord itself. There is no separate StatusFixer app, background service, or local HTTP server."}
                     </Paragraph>
                     <Paragraph>
                         Discord's own game detection is hidden, so a game running in the background no longer
@@ -803,8 +809,7 @@ export default definePlugin({
                         generated icon is used instead.
                     </Paragraph>
                     <Paragraph>
-                        The helper listens only on 127.0.0.1. Window titles are not shared unless you enable
-                        "Show the current window/tab title".
+                        Window titles are not shared unless you enable "Show the current window/tab title".
                     </Paragraph>
                 </Card>
             </Flex>
@@ -814,7 +819,7 @@ export default definePlugin({
     start() {
         const native = IS_WEB ? null : getNative();
         if (!IS_WEB && !native) {
-            warnMissingHelper("The native helper is not available. Restart Discord or run Install.bat again.");
+            warnMissingHelper("built-in native detection is not available. Restart Discord or run Install.bat again.");
             return;
         }
 
@@ -837,7 +842,7 @@ export default definePlugin({
         } else if (native) {
             void native.ensureHelper().then(status => {
                 if (!status.ok) {
-                    warnMissingHelper(status.error ?? "Native helper did not start.");
+                    warnMissingHelper("built-in native detection did not start. Restart Discord or run Install.bat again.");
                 }
             });
         }

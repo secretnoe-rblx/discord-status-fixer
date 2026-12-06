@@ -37,16 +37,19 @@ Discord Web в Chrome/Edge/Firefox.
    - проверит Node.js и Git;
    - скачает/обновит Vencord в `%LOCALAPPDATA%\Vencord`;
    - скопирует плагин StatusFixer;
-   - скомпилирует `StatusFixerHelper.exe`;
    - соберёт Vencord;
-   - закроет Discord, пропатчит его и запустит снова;
-   - добавит helper в автозапуск Windows.
+   - закроет Discord, пропатчит его и запустит снова.
 4. Discord → **Settings → Vencord → Plugins → StatusFixer**. Плагин включён по
    умолчанию, но проверь.
 5. Discord → **Settings → Activity Privacy → Activity Status** должен быть
    **включён**. Без этого никто не увидит статус.
 
 Если Windows покажет «Windows protected your PC» — **More info → Run anyway**.
+
+В desktop-версии определение активного окна работает **внутри Discord**: плагин
+запускает скрытый PowerShell-воркер как дочерний процесс Discord. Отдельного
+`StatusFixerHelper.exe`, фоновой службы и локального HTTP-сервера нет. Когда
+Discord закрывается, воркер завершается вместе с ним.
 
 ## Проверка
 
@@ -63,21 +66,41 @@ Discord Web в Chrome/Edge/Firefox.
 Discord заменяет `app.asar`, поэтому Vencord нужно пропатчить заново. Просто
 запусти **`Install.bat`** ещё раз. Это занимает меньше минуты.
 
-## Helper
+## Как работает определение в desktop
 
-`Install.bat` создаёт:
+Плагин раз в 2 секунды просит нативный мост внутри Discord определить активное
+окно. Мост использует Win32 через встроенный C#-код и не открывает сетевых
+портов.
+
+Файлы:
 
 ```text
-%LOCALAPPDATA%\Vencord\bin\StatusFixerHelper.exe
-%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\StatusFixerHelper.vbs
+%LOCALAPPDATA%\Vencord\statusFixer\foreground.ps1
+%LOCALAPPDATA%\Vencord\statusFixer-native.log
 ```
 
-Helper:
+`foreground.ps1` создаётся автоматически при запуске плагина. Лог помогает
+диагностировать запуск: в нём должны быть строки `worker started` и название
+активного процесса.
+
+## Helper для Discord Web
+
+Helper нужен **только** для Discord Web в Chrome/Edge/Firefox: расширение не
+имеет доступа к Win32 и не может само узнать активное окно. Для desktop он не
+используется.
+
+Установить helper для браузера:
+
+```text
+browser\Install-Helper.bat
+```
+
+Скрипт компилирует `StatusFixerHelper.exe`, добавляет автозапуск Windows и
+запускает его. Helper:
 
 - работает в фоне, без окна и без прав администратора;
 - слушает только `127.0.0.1:47823`;
-- запускается при входе в Windows и остаётся работать после закрытия Discord —
-  это нужно для Discord Web в Chrome;
+- остаётся работать после закрытия Discord — это нужно для Discord Web;
 - не логинится в Discord, не читает токен и не отправляет сообщения;
 - сам статус публикует Discord через Vencord, helper только отдаёт данные об
   активном окне и иконку.
@@ -94,7 +117,7 @@ browser\Stop-Helper.bat
 browser\Start-Helper.vbs
 ```
 
-Лог:
+Лог web-helper:
 
 ```text
 %LOCALAPPDATA%\Vencord\statusFixer.log
@@ -104,8 +127,14 @@ browser\Start-Helper.vbs
 
 # Часть 2. Chrome / Edge / Opera (Discord Web)
 
-Для Discord Web используется тот же helper. `Install.bat` уже должен быть
-выполнен — он компилирует helper и ставит автозапуск.
+Для Discord Web нужен helper, потому что Chrome-расширение не может читать Win32.
+Установи его отдельно:
+
+```text
+browser\Install-Helper.bat
+```
+
+Desktop-версии этот helper не нужен.
 
 ## Установка расширения
 
@@ -182,11 +211,12 @@ Discord → **Settings → Vencord → Plugins → StatusFixer**.
 # Иконки
 
 - Игры используют штатную иконку Discord.
-- Остальные приложения — иконку из `.exe`. Helper вписывает её в квадрат
+- Остальные приложения — иконку из `.exe`. Нативный мост вписывает её в квадрат
   256×256 с прозрачным отступом, чтобы она не обрезалась в карточке.
 - Для неизвестных приложений иконка один раз загружается на `pomf2.lain.la`.
   Это нужно, потому что Discord проксирует картинки через свой CDN.
-- Кэш URL: `%APPDATA%\Vencord\statusFixer-icons.json`.
+- Кэш URL: `%LOCALAPPDATA%\Vencord\statusFixer-icons.json` (desktop) или
+  `%APPDATA%\Vencord\statusFixer-icons.json` (web-helper).
 - Если загрузка выключена или недоступна, используется публичная иконка или
   иконка с инициалами. Вопроса вместо иконки быть не должно.
 - Загружается только PNG иконки. Названия окон и их содержимое не загружаются.
@@ -198,6 +228,7 @@ Discord → **Settings → Vencord → Plugins → StatusFixer**.
 Удалить кэш иконок:
 
 ```text
+%LOCALAPPDATA%\Vencord\statusFixer-icons.json
 %APPDATA%\Vencord\statusFixer-icons.json
 ```
 
@@ -205,17 +236,27 @@ Discord → **Settings → Vencord → Plugins → StatusFixer**.
 
 # Как это работает
 
-1. `StatusFixerHelper.exe` опрашивает активное окно Windows через Win32.
-2. Vencord-плагин забирает данные у helper по `127.0.0.1:47823`.
-3. Плагин патчит `LocalActivityStore.getActivities()` — список активностей,
+## Discord desktop
+
+1. Плагин запускает скрытый нативный мост внутри процесса Discord. Мост
+   опрашивает активное окно Windows через Win32 (C# через PowerShell).
+2. Плагин патчит `LocalActivityStore.getActivities()` — список активностей,
    который Discord отправляет в статус.
-4. Если у активного приложения есть свой Rich Presence (например, VS Code),
+3. Если у активного приложения есть свой Rich Presence (например, VS Code),
    показывается он.
-5. RPC фоновых приложений и встроенное определение игр Discord фильтруются.
-6. Иконка из `.exe` при необходимости загружается на публичный хост, а в
+4. RPC фоновых приложений и встроенное определение игр Discord фильтруются.
+5. Иконка из `.exe` при необходимости загружается на публичный хост, а в
    активность попадает только URL.
-7. Для Discord Web используется тот же helper; браузерное расширение —
-   это Vencord Web с плагином StatusFixer.
+6. Когда Discord закрывается, нативный воркер завершается вместе с ним. Отдельного
+   приложения, службы или локального HTTP-сервера нет.
+
+## Discord Web
+
+1. `StatusFixerHelper.exe` (устанавливается отдельно через
+   `browser\Install-Helper.bat`) опрашивает активное окно Windows через Win32.
+2. Vencord Web-плагин забирает данные у helper по `127.0.0.1:47823`.
+3. Дальше логика та же: фильтрация RPC, определение игр, иконки.
+4. Helper нужен только потому, что Chrome-расширение не имеет доступа к Win32.
 
 ---
 
@@ -227,13 +268,14 @@ Discord → **Settings → Vencord → Plugins → StatusFixer**.
 - Проверь **Activity Status** в Discord.
 - Перезапусти Discord.
 - Запусти `Install.bat` ещё раз после обновления Discord.
-- Посмотри `%LOCALAPPDATA%\Vencord\statusFixer.log` — там должно быть
-  `Started on 127.0.0.1:47823`.
+- Посмотри `%LOCALAPPDATA%\Vencord\statusFixer-native.log` — там должны быть
+  `worker started` и название активного процесса.
 
-### «StatusFixerHelper.exe was not found»
+### «built-in native detection did not start»
 
-Запусти `Install.bat` ещё раз. Файл должен появиться в
-`%LOCALAPPDATA%\Vencord\bin\StatusFixerHelper.exe`.
+Перезапусти Discord. Если не помогло — запусти `Install.bat` ещё раз и посмотри
+`%LOCALAPPDATA%\Vencord\statusFixer-native.log`: в нём будет ошибка PowerShell
+или компилятора.
 
 ### VS Code перебивает Chrome, когда Chrome в фокусе
 
@@ -260,7 +302,8 @@ Discord → **Settings → Vencord → Plugins → StatusFixer**.
 
 - Включи **Use app icons**.
 - Первый фокус на новом приложении может занять несколько секунд.
-- Проверь `%APPDATA%\Vencord\statusFixer-icons.json`.
+- Проверь `%LOCALAPPDATA%\Vencord\statusFixer-icons.json` (desktop) или
+  `%APPDATA%\Vencord\statusFixer-icons.json` (web-helper).
 - Если `pomf2.lain.la` недоступен, включи/выключи **Use executable icons**
   или подожди; будет публичная иконка или инициалы.
 
@@ -276,18 +319,23 @@ Discord → **Settings → Vencord → Plugins → StatusFixer**.
 ## Discord desktop
 
 1. Отключи StatusFixer в Vencord или запусти Vencord uninstaller.
-2. Останови helper: `browser\Stop-Helper.bat`.
-3. Удали автозапуск:
-   `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\StatusFixerHelper.vbs`.
-4. При желании удали:
-   `%LOCALAPPDATA%\Vencord\bin\StatusFixerHelper.exe`;
+2. Нативный воркер завершается вместе с Discord. Отдельный helper для desktop
+   не устанавливается.
+3. При желании удали:
    `%LOCALAPPDATA%\Vencord\src\userplugins\statusFixer`;
+   `%LOCALAPPDATA%\Vencord\statusFixer`;
+   `%LOCALAPPDATA%\Vencord\statusFixer-native.log`;
+   `%LOCALAPPDATA%\Vencord\statusFixer-icons.json`;
    `%APPDATA%\Vencord\statusFixer-icons.json`.
 
-## Chrome
+## Discord Web
 
-Удали Vencord Web на `chrome://extensions` (или в `about:debugging` в Firefox).
-Папку с распакованным расширением можно удалить после этого.
+1. Останови helper: `browser\Stop-Helper.bat`.
+2. Удали автозапуск:
+   `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\StatusFixerHelper.vbs`.
+3. При желании удали `%LOCALAPPDATA%\Vencord\bin\StatusFixerHelper.exe`.
+4. Удали Vencord Web на `chrome://extensions` (или в `about:debugging` в Firefox).
+   Папку с распакованным расширением можно удалить после этого.
 
 ---
 
@@ -300,7 +348,15 @@ Discord → **Settings → Vencord → Plugins → StatusFixer**.
 1. Скопируй `plugins/*` в
    `%LOCALAPPDATA%\Vencord\src\userplugins\statusFixer\`
    (или просто запусти `Install.bat`).
-2. Запусти `Install.bat` ещё раз — он пересоберёт Vencord и helper.
+2. Запусти `Install.bat` ещё раз — он пересоберёт Vencord.
+
+Если менял `native/StatusFixerHelper.cs`, сначала перегенерируй встроенный мост:
+
+```text
+node tools\build-powershell.mjs
+```
+
+Затем снова запусти `Install.bat`.
 
 ## Browser
 
@@ -327,7 +383,8 @@ StatusFixer/
   README.md                   английская документация
   GUIDE.ru.md                 этот гайд
   plugins/                    исходники Vencord-плагина
-  native/                     исходник helper (C#)
+  native/                     исходник C# для web-helper
+  tools/                      генератор встроенного нативного моста
   browser/                    готовые Chrome/Firefox/userscript сборки
 ```
 
@@ -337,7 +394,10 @@ StatusFixer/
 
 - Это неофициальный плагин. Discord обычно не банит за Vencord, но используй
   на свой страх и риск.
-- Helper не требует прав администратора и слушает только `127.0.0.1`.
+- Desktop-версия запускает скрытый PowerShell-воркер как дочерний процесс
+  Discord. Он не слушает порты, не требует прав администратора и завершается
+  вместе с Discord.
+- Web-helper не требует прав администратора и слушает только `127.0.0.1`.
 - Vencord и Vencord Web распространяются под GPL-3.0; проект StatusFixer —
   MIT. Подробности в `THIRD_PARTY_NOTICES.md`.
 - Не удаляй и не перемещай папку `%LOCALAPPDATA%\Vencord` — Discord загружает

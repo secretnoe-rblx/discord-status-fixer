@@ -6,21 +6,23 @@ Prebuilt Vencord Web builds with the **StatusFixer** plugin included:
 - `extension-firefox.zip` — Firefox
 - `Vencord.user.js` — Tampermonkey / Violentmonkey
 
-The browser version uses the same local `StatusFixerHelper.exe` as the desktop
-version. The helper reads the focused Windows window and serves the data to the
-Discord Web page on `127.0.0.1:47823`.
+The browser version needs a small local `StatusFixerHelper.exe`. Unlike the
+desktop app (which detects the focused window inside Discord itself), a Chrome
+extension cannot read Win32 foreground-window information, so this helper serves
+the data to the Discord Web page on `127.0.0.1:47823`.
 
 ## Before installing the extension
 
-Run **`Install.bat`** once from the project folder. It will:
+Run **`Install-Helper.bat`** once from this folder. It will:
 
-- compile the helper;
-- install a Windows Startup entry that keeps the helper running in the
-  background (also when only Chrome is open);
-- install the desktop Vencord version.
+- compile the small web helper;
+- install a Windows Startup entry that keeps it running in the background
+  (also when only Chrome is open);
+- start it immediately.
 
-After that, the helper should be running. If it is not, start it manually with
-`Start-Helper.vbs` in this folder. `Stop-Helper.bat` stops it.
+You do **not** need to run the desktop `Install.bat` for the web version. If the
+helper is not running, start it manually with `Start-Helper.vbs`. `Stop-Helper.bat`
+stops it.
 
 ## Chrome / Edge
 
@@ -72,7 +74,7 @@ https://discord.com/app.
 
 ## Requirements and limitations
 
-- Windows 10/11 and the local helper from `Install.bat`.
+- Windows 10/11 and the local helper from `Install-Helper.bat`.
 - The Discord Web tab must stay open while you want the status to update.
 - Chrome/Edge need the extension loaded once (Developer mode → Load unpacked).
 - If Chrome shows a local-network permission prompt for Discord, allow it.
@@ -87,8 +89,9 @@ https://discord.com/app.
 
 After changing the plugin:
 
-1. Run `Install.bat` or copy `plugins/*` into
-   `%LOCALAPPDATA%\Vencord\src\userplugins\statusFixer\`.
+1. Run `Install.bat` (desktop) or copy `plugins/*` into
+   `%LOCALAPPDATA%\Vencord\src\userplugins\statusFixer\`. The desktop bridge
+   needs `statusFixer.powershell.ts` copied as `powershell.ts` too.
 2. Run `browser\build-browser.ps1`.
 3. The updated `extension-chrome.zip`, `extension-firefox.zip` and
    `Vencord.user.js` appear in this folder.

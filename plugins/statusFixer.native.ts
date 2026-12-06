@@ -1,60 +1,15 @@
 import { spawn, type ChildProcess } from "child_process";
 import { createHash, randomBytes } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { request as httpRequest } from "http";
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { request as httpsRequest } from "https";
+import { tmpdir } from "os";
 import { join } from "path";
+import { createInterface } from "readline";
 
 import type { IpcMainInvokeEvent } from "electron";
 
+import { FOREGROUND_SCRIPT } from "./powershell";
 import type { HelperState, HelperStatus } from "./types";
-
-const DEFAULT_PORT = 47823;
-const HELPER_NAME = "StatusFixerHelper.exe";
-
-let helper: ChildProcess | null = null;
-let helperPort = DEFAULT_PORT;
-let ensurePromise: Promise<HelperStatus> | null = null;
-
-function delay(ms: number) {
-    return new Promise<void>(resolve => setTimeout(resolve, ms));
-}
-
-function dataDirs(): string[] {
-    const dirs: string[] = [];
-    if (process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, "Vencord"));
-    if (process.env.APPDATA) dirs.push(join(process.env.APPDATA, "Vencord"));
-    return dirs;
-}
-
-function helperPaths(): string[] {
-    const paths: string[] = [];
-    for (const dir of dataDirs()) {
-        paths.push(join(dir, "bin", HELPER_NAME));
-        paths.push(join(dir, "statusFixer", HELPER_NAME));
-    }
-    return paths;
-}
-
-function findHelper(): string | null {
-    for (const path of helperPaths()) {
-        try {
-            if (existsSync(path)) return path;
-        } catch { }
-    }
-    return null;
-}
-
-function readPortFile(): number | null {
-    for (const dir of dataDirs()) {
-        try {
-            const value = readFileSync(join(dir, "statusFixer.port"), "utf8").trim();
-            const port = Number.parseInt(value, 10);
-            if (Number.isFinite(port) && port > 0 && port < 65536) return port;
-        } catch { }
-    }
-    return null;
-}
 
 interface IconCacheEntry {
     url: string;
@@ -65,18 +20,177 @@ type IconCache = Record<string, IconCacheEntry>;
 
 const ICON_CACHE_TTL = 30 * 24 * 60 * 60 * 1000;
 const iconUploads = new Map<string, Promise<string | null>>();
+
+let worker: ChildProcess | null = null;
+let workerReady: Promise<void> | null = null;
+let workerLines: ReturnType<typeof createInterface> | null = null;
+let requestChain: Promise<unknown> = Promise.resolve();
+let logFile: string | null | undefined;
+let lastLoggedForeground = "";
+
+const pending = new Array<{
+    resolve(value: string): void;
+    reject(error: Error): void;
+    timer: ReturnType<typeof setTimeout>;
+}>();
+
 let iconCache: IconCache | null = null;
 let iconCacheFile: string | null | undefined;
+
+function delay(ms: number) {
+    return new Promise<void>(resolve => setTimeout(resolve, ms));
+}
+
+function dataDir(): string | null {
+    if (process.env.LOCALAPPDATA) return join(process.env.LOCALAPPDATA, "Vencord");
+    if (process.env.APPDATA) return join(process.env.APPDATA, "Vencord");
+    return null;
+}
+
+function log(message: string) {
+    if (logFile === undefined) {
+        const dir = dataDir();
+        if (!dir) {
+            logFile = null;
+        } else {
+            try {
+                mkdirSync(dir, { recursive: true });
+                logFile = join(dir, "statusFixer-native.log");
+            } catch {
+                logFile = null;
+            }
+        }
+    }
+
+    if (!logFile) return;
+
+    try {
+        try {
+            if (statSync(logFile).size > 1024 * 1024) {
+                writeFileSync(logFile, "", "utf8");
+            }
+        } catch { }
+
+        appendFileSync(logFile, `${new Date().toISOString()} ${message}\n`, "utf8");
+    } catch { }
+}
+
+function scriptPath(): string {
+    const dir = dataDir();
+    if (dir) {
+        try {
+            const folder = join(dir, "statusFixer");
+            mkdirSync(folder, { recursive: true });
+            return join(folder, "foreground.ps1");
+        } catch { }
+    }
+
+    return join(tmpdir(), "StatusFixer-foreground.ps1");
+}
+
+function rejectPending(error: Error) {
+    for (const item of pending.splice(0)) {
+        clearTimeout(item.timer);
+        item.reject(error);
+    }
+}
+
+function startWorker(): Promise<void> {
+    if (worker && !worker.killed) return Promise.resolve();
+    if (workerReady) return workerReady;
+
+    workerReady = new Promise<void>((resolve, reject) => {
+        try {
+            const path = scriptPath();
+            writeFileSync(path, FOREGROUND_SCRIPT, "utf8");
+
+            const child = spawn("powershell.exe", [
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-File", path
+            ], {
+                windowsHide: true,
+                stdio: ["pipe", "pipe", "pipe"]
+            });
+
+            worker = child;
+            workerLines = createInterface({ input: child.stdout! });
+
+            workerLines.on("line", line => {
+                const item = pending.shift();
+                if (!item) {
+                    if (line && line !== "{}") {
+                        log(`unexpected output: ${line.slice(0, 200)}`);
+                    }
+                    return;
+                }
+                clearTimeout(item.timer);
+                item.resolve(line);
+            });
+
+            child.stderr?.on("data", data => {
+                const text = String(data).trim();
+                if (text) log(`PowerShell: ${text.slice(0, 1000)}`);
+            });
+
+            child.once("error", error => {
+                if (worker === child) {
+                    worker = null;
+                    workerReady = null;
+                }
+                log(`worker failed: ${String(error)}`);
+                rejectPending(new Error(`PowerShell worker failed: ${String(error)}`));
+                reject(error);
+            });
+
+            child.once("exit", (code, signal) => {
+                if (worker === child) {
+                    worker = null;
+                    workerReady = null;
+                }
+                log(`worker exited: ${code ?? signal ?? "unknown"}`);
+                rejectPending(new Error(`PowerShell worker exited: ${code ?? signal ?? "unknown"}`));
+            });
+
+            log(`worker started: ${path}`);
+            resolve();
+        } catch (error) {
+            worker = null;
+            workerReady = null;
+            log(`worker could not start: ${String(error)}`);
+            reject(error);
+        }
+    });
+
+    return workerReady;
+}
+
+function request(command: string, timeoutMs = 30000): Promise<string> {
+    const run = requestChain.then(async () => {
+        await startWorker();
+        if (!worker || !worker.stdin) throw new Error("PowerShell worker is not available");
+
+        return new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                try { worker?.kill(); } catch { }
+                reject(new Error("PowerShell worker timeout"));
+            }, timeoutMs);
+
+            pending.push({ resolve, reject, timer });
+            worker!.stdin!.write(command + "\n");
+        });
+    });
+
+    requestChain = run.catch(() => { });
+    return run;
+}
 
 function iconCachePath(): string | null {
     if (iconCacheFile !== undefined) return iconCacheFile;
 
-    const dir = process.env.APPDATA
-        ? join(process.env.APPDATA, "Vencord")
-        : process.env.LOCALAPPDATA
-            ? join(process.env.LOCALAPPDATA, "Vencord")
-            : null;
-
+    const dir = dataDir();
     if (!dir) {
         iconCacheFile = null;
         return null;
@@ -116,33 +230,6 @@ function saveIconCache() {
     try {
         writeFileSync(file, JSON.stringify(iconCache, null, 2), "utf8");
     } catch { }
-}
-
-function requestBuffer(port: number, path: string, timeoutMs = 5000): Promise<Buffer> {
-    return new Promise((resolve, reject) => {
-        const req = httpRequest({
-            host: "127.0.0.1",
-            port,
-            path,
-            method: "GET",
-            timeout: timeoutMs,
-            headers: { Accept: "image/png" }
-        }, response => {
-            if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
-                response.resume();
-                reject(new Error(`HTTP ${response.statusCode ?? 0}`));
-                return;
-            }
-
-            const chunks: Buffer[] = [];
-            response.on("data", chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-            response.on("end", () => resolve(Buffer.concat(chunks)));
-        });
-
-        req.on("timeout", () => req.destroy(new Error("Icon request timed out")));
-        req.on("error", reject);
-        req.end();
-    });
 }
 
 function uploadToHost(host: string, data: Buffer, filename: string): Promise<string | null> {
@@ -207,165 +294,41 @@ async function uploadIcon(data: Buffer, hash: string): Promise<string | null> {
     return null;
 }
 
-function requestJson(port: number, path: string, method = "GET", timeoutMs = 2500): Promise<any> {
-    return new Promise((resolve, reject) => {
-        const req = httpRequest({
-            host: "127.0.0.1",
-            port,
-            path,
-            method,
-            timeout: timeoutMs,
-            headers: { Accept: "application/json" }
-        }, response => {
-            let data = "";
-            response.setEncoding("utf8");
-            response.on("data", chunk => data += chunk);
-            response.on("end", () => {
-                if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
-                    reject(new Error(`HTTP ${response.statusCode ?? 0}: ${data.slice(0, 200)}`));
-                    return;
-                }
-
-                try {
-                    resolve(JSON.parse(data));
-                } catch (error) {
-                    reject(new Error(`Invalid JSON from helper: ${data.slice(0, 200)}`));
-                }
-            });
-        });
-
-        req.on("timeout", () => req.destroy(new Error("Helper request timed out")));
-        req.on("error", reject);
-        req.end();
-    });
-}
-
-async function health(port: number): Promise<boolean> {
-    try {
-        const result = await requestJson(port, "/health", "GET", 800);
-        return result?.ok === true;
-    } catch {
-        return false;
-    }
-}
-
-async function ensureHelperInner(): Promise<HelperStatus> {
-    const candidates: number[] = [];
-    for (const port of [readPortFile(), helperPort, DEFAULT_PORT]) {
-        if (port && !candidates.includes(port)) candidates.push(port);
-    }
-
-    for (const port of candidates) {
-        if (await health(port)) {
-            helperPort = port;
-            return { ok: true, port };
-        }
-    }
-
-    const exe = findHelper();
-    if (!exe) {
-        return {
-            ok: false,
-            error: `StatusFixerHelper.exe was not found. Run Install.bat again (expected in ${helperPaths().join(" or ")}).`
-        };
-    }
-
-    console.info("[StatusFixer] Starting native helper:", exe);
-
-    let child: ChildProcess;
-    try {
-        // Keep the helper alive after Discord exits so Discord Web in Chrome
-        // can continue to use it. The Startup entry starts it at login too.
-        child = spawn(exe, [], {
-            windowsHide: true,
-            stdio: "ignore",
-            detached: true
-        });
-        child.unref();
-    } catch (error) {
-        return { ok: false, error: `Could not start StatusFixerHelper.exe: ${String(error)}` };
-    }
-
-    helper = child;
-    let exitCode: number | null = null;
-    let spawnError: string | null = null;
-
-    child.once("exit", (code, signal) => {
-        exitCode = code;
-        if (helper === child) helper = null;
-        console.info("[StatusFixer] Native helper exited:", code, signal);
-    });
-    child.once("error", error => {
-        spawnError = String(error);
-        if (helper === child) helper = null;
-    });
-
-    for (let attempt = 0; attempt < 60; attempt++) {
-        await delay(100);
-
-        if (spawnError) {
-            return { ok: false, error: `Could not start StatusFixerHelper.exe: ${spawnError}` };
-        }
-
-        const port = readPortFile() ?? DEFAULT_PORT;
-        if (await health(port)) {
-            helperPort = port;
-            return { ok: true, port };
-        }
-
-        if (exitCode !== null) {
-            return { ok: false, error: `StatusFixerHelper.exe exited with code ${exitCode}. See %LOCALAPPDATA%\\Vencord\\statusFixer.log.` };
-        }
-    }
-
-    return { ok: false, error: "StatusFixerHelper.exe did not start in time. See %LOCALAPPDATA%\\Vencord\\statusFixer.log." };
-}
-
 export async function ensureHelper(_: IpcMainInvokeEvent): Promise<HelperStatus> {
-    if (ensurePromise) return ensurePromise;
-
-    ensurePromise = ensureHelperInner()
-        .catch(error => ({ ok: false, error: String(error) }))
-        .finally(() => {
-            ensurePromise = null;
-        });
-
-    return ensurePromise;
+    try {
+        const line = await request("ping", 30000);
+        if (line !== '{"ok":true}') throw new Error(`Unexpected readiness response: ${line.slice(0, 120)}`);
+        return { ok: true };
+    } catch (error) {
+        log(`not ready: ${String(error)}`);
+        return { ok: false, error: String(error) };
+    }
 }
 
 export async function getState(_: IpcMainInvokeEvent, pids: number[]): Promise<HelperState> {
     const uniquePids = Array.from(new Set((pids ?? []).filter(pid => Number.isFinite(pid) && pid > 0)));
-    const query = uniquePids.length > 0 ? `?pids=${encodeURIComponent(uniquePids.join(","))}` : "";
+    const line = await request(`state ${uniquePids.join(",")}`);
 
-    try {
-        return await requestJson(helperPort, "/state" + query);
-    } catch (error) {
-        const status = await ensureHelper(_);
-        if (!status.ok) {
-            throw new Error(status.error ?? String(error));
+    if (!line) throw new Error("Empty response from the PowerShell worker");
+    const state = JSON.parse(line) as HelperState;
+    if (state.foreground) {
+        const signature = `${state.foreground.process}|${state.foreground.pid}`;
+        if (signature !== lastLoggedForeground) {
+            lastLoggedForeground = signature;
+            log(`state: ${state.foreground.process} (${state.foreground.pid})`);
         }
-        return await requestJson(status.port ?? helperPort, "/state" + query);
     }
+    return state;
 }
 
 export async function getIconUrl(_: IpcMainInvokeEvent, pid: number, allowUpload: boolean): Promise<string | null> {
     if (!pid || pid <= 0) return null;
 
-    let icon: Buffer;
-    try {
-        icon = await requestBuffer(helperPort, `/icon?pid=${pid}`);
-    } catch (error) {
-        const status = await ensureHelper(_);
-        if (!status.ok) return null;
+    const base64 = await request(`icon ${pid}`, 15000);
+    if (!base64) return null;
 
-        try {
-            icon = await requestBuffer(status.port ?? helperPort, `/icon?pid=${pid}`);
-        } catch {
-            return null;
-        }
-    }
-
-    if (!icon || icon.length < 8 || icon.length > 4 * 1024 * 1024) return null;
+    const icon = Buffer.from(base64, "base64");
+    if (icon.length < 8 || icon.length > 4 * 1024 * 1024) return null;
     if (icon[0] !== 0x89 || icon[1] !== 0x50 || icon[2] !== 0x4E || icon[3] !== 0x47) return null;
 
     const hash = createHash("sha256").update(icon).digest("hex");
@@ -397,7 +360,15 @@ export async function getIconUrl(_: IpcMainInvokeEvent, pid: number, allowUpload
 }
 
 export async function stopHelper(_: IpcMainInvokeEvent): Promise<void> {
-    // The helper is shared with Discord Web in Chrome, so it is intentionally
-    // left running when the desktop plugin stops. Use browser\Stop-Helper.bat
-    // to stop it manually.
+    const current = worker;
+    worker = null;
+    workerReady = null;
+    lastLoggedForeground = "";
+
+    rejectPending(new Error("PowerShell worker stopped"));
+
+    if (current && current.exitCode === null) {
+        try { current.kill(); } catch { }
+        await delay(100);
+    }
 }

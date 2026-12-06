@@ -18,6 +18,14 @@ that application is focused.
 The status is updated through Vencord, so your Discord client must already use
 Vencord. `Install.bat` installs/updates Vencord and the plugin automatically.
 
+On the **desktop app**, detection runs inside Discord itself: no separate
+`StatusFixerHelper.exe`, no background service, and no local HTTP server. The
+small Windows bridge is started and stopped by the plugin together with Discord.
+
+The **browser version** still needs a tiny local helper, because a Chrome
+extension cannot read Win32 foreground-window information. That helper is only
+for Discord Web and is installed separately with `browser\Install-Helper.bat`.
+
 ---
 
 ## Requirements
@@ -35,14 +43,15 @@ The installer installs Node.js and Git automatically if they are missing.
 
 1. Extract the whole `StatusFixer` folder anywhere.
 2. Run **`Install.bat`**.
-3. Wait for the installer to finish. It will close Discord, build Vencord,
-   compile the native helper and patch Discord.
+3. Wait for the installer to finish. It will close Discord, install/update
+   Vencord, build the plugin and patch Discord.
 4. Discord starts again. Open **Settings → Vencord → Plugins → StatusFixer** and
    make sure the plugin is enabled. It is enabled by default.
 
 If Windows shows the blue "Windows protected your PC" window, click
-**More info → Run anyway**. The helper is compiled locally from the source in
-`native\StatusFixerHelper.cs`; it is not downloaded as a binary.
+**More info → Run anyway**. The desktop plugin uses the Windows PowerShell and
+.NET Framework components that already ship with Windows; nothing extra is
+compiled or installed as a separate application.
 
 ### After a Discord update
 
@@ -75,7 +84,7 @@ the same focused app, not just you.
 The status card uses the focused app's real icon:
 
 - Games use Discord's own game artwork (application ID).
-- By default, the app's executable icon is extracted by the local helper. It is
+- By default, the app's executable icon is extracted by the native bridge. It is
   centered on a square canvas with a small transparent margin, so it fits the
   status card instead of touching or overflowing the edges.
 - That PNG is uploaded once to `pomf2.lain.la` (a public file host), because
@@ -85,8 +94,9 @@ The status card uses the focused app's real icon:
   (normalized to a square with transparent padding) and the rest use a generated
   icon with the app's initials, so you do not get a question mark.
 
-The uploaded icon URLs are cached in `%APPDATA%\Vencord\statusFixer-icons.json`
-and reused. You can disable executable icons in the plugin settings.
+The uploaded icon URLs are cached in `%LOCALAPPDATA%\Vencord\statusFixer-icons.json`
+(desktop) or `%APPDATA%\Vencord\statusFixer-icons.json` (web helper) and reused.
+You can disable executable icons in the plugin settings.
 
 If you also use Vencord's **CustomRPC** or another plugin that publishes a
 "Playing" activity, StatusFixer may hide that activity while a different window
@@ -102,9 +112,10 @@ A browser version is included in the `browser` folder:
 - `browser/extension-firefox.zip` — Firefox
 - `browser/Vencord.user.js` — Tampermonkey / Violentmonkey
 
-Run `Install.bat` once: it compiles the helper and adds a Windows Startup entry
-so the helper also runs when only Chrome is open. Then load the extension once
-(Chrome does not allow a page to install an unpacked extension silently):
+Run `browser\Install-Helper.bat` once: it compiles the small web helper and adds
+a Windows Startup entry so the helper also runs when only Chrome is open. Then
+load the extension once (Chrome does not allow a page to install an unpacked
+extension silently):
 
 1. Unzip `browser/extension-chrome.zip`.
 2. Open `chrome://extensions` → enable **Developer mode** → **Load unpacked**.
@@ -155,43 +166,59 @@ it is not required.
 ```
 StatusFixer/
   Install.bat                  starts install.ps1
-  install.ps1                  installs Vencord, compiles helper, builds plugin
+  install.ps1                  installs Vencord, builds the plugin, patches Discord
   README.md
   plugins/
     statusFixer.tsx            Vencord renderer plugin
-    statusFixer.native.ts      Electron main-process bridge to the helper
+    statusFixer.native.ts      Electron main-process native bridge
+    statusFixer.powershell.ts  generated embedded Windows bridge (do not edit)
     statusFixer.types.ts       shared TypeScript types
     statusFixer.icons.ts       known app icon mappings
   native/
-    StatusFixerHelper.cs       Win32 foreground-window helper (C#)
+    StatusFixerHelper.cs       Win32 source used by the web helper
+  tools/
+    build-powershell.mjs       regenerates statusFixer.powershell.ts
   browser/
     extension-chrome.zip       prebuilt Vencord Web (Chrome/Edge/Opera)
     extension-firefox.zip      prebuilt Vencord Web (Firefox)
     Vencord.user.js            prebuilt userscript
     build-browser.ps1          rebuilds the browser files
+    Install-Helper.bat         installs the helper for Discord Web only
+    install-helper.ps1         compiles and autostarts the web helper
     Start-Helper.vbs           starts the helper hidden
     Stop-Helper.bat            stops the helper
     README.md                  browser installation
 ```
 
-After installation:
+After desktop installation:
 
 ```
 %LOCALAPPDATA%\Vencord\src\userplugins\statusFixer\
-%LOCALAPPDATA%\Vencord\bin\StatusFixerHelper.exe
-%APPDATA%\Vencord\bin\StatusFixerHelper.exe
-%APPDATA%\Vencord\statusFixer-icons.json
-%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\StatusFixerHelper.vbs
+%LOCALAPPDATA%\Vencord\statusFixer\foreground.ps1
+%LOCALAPPDATA%\Vencord\statusFixer-native.log
+%LOCALAPPDATA%\Vencord\statusFixer-icons.json
 ```
 
-The helper listens only on `127.0.0.1` (port `47823`, or the next free port).
-It writes the chosen port to `%LOCALAPPDATA%\Vencord\statusFixer.port`.
-`Install.bat` adds a Startup entry that starts it hidden, so it can also serve
-Discord Web in Chrome. The desktop Vencord bridge uses that helper and leaves it
-alive; if no startup helper exists, the bridge starts it and leaves it running
-too. Use `browser\Stop-Helper.bat` to stop it.
+The desktop plugin starts a hidden PowerShell worker as a child of Discord. The
+worker embeds the C# Win32 code from `native\StatusFixerHelper.cs`, so there is no
+separate executable and no listening socket. When Discord exits, its stdin pipe
+closes and the worker exits too. `Stop-StatusFixerHelper` / `Stop-Helper.bat` are
+only for the browser helper.
 
-For debugging you can query it from a browser or PowerShell:
+Only if you installed the browser helper:
+
+```
+%LOCALAPPDATA%\Vencord\bin\StatusFixerHelper.exe
+%APPDATA%\Vencord\bin\StatusFixerHelper.exe
+%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\StatusFixerHelper.vbs
+%LOCALAPPDATA%\Vencord\statusFixer.log
+```
+
+That helper listens only on `127.0.0.1` (port `47823`, or the next free port) and
+writes the chosen port to `%LOCALAPPDATA%\Vencord\statusFixer.port`. It is used
+only by Discord Web. The desktop plugin does not connect to it.
+
+For debugging the web helper you can query it from a browser or PowerShell:
 
 ```
 http://127.0.0.1:47823/health
@@ -199,12 +226,6 @@ http://127.0.0.1:47823/state
 http://127.0.0.1:47823/state?pids=1234,5678
 http://127.0.0.1:47823/icon?pid=1234
 http://127.0.0.1:47823/icon-url?pid=1234
-```
-
-Logs:
-
-```
-%LOCALAPPDATA%\Vencord\statusFixer.log
 ```
 
 ---
@@ -215,12 +236,15 @@ Logs:
 - Check that StatusFixer is enabled in Vencord settings.
 - Check that Activity Status is enabled in Discord.
 - Run `Install.bat` again after a Discord update.
-- Look at `%LOCALAPPDATA%\Vencord\statusFixer.log`; the helper should log
-  `Started on 127.0.0.1:47823`.
+- Look at `%LOCALAPPDATA%\Vencord\statusFixer-native.log`; the desktop bridge
+  should log `worker started` and the focused process name.
 
-**"StatusFixerHelper.exe was not found"**
-- Run `Install.bat` again. The helper is compiled into
-  `%LOCALAPPDATA%\Vencord\bin\StatusFixerHelper.exe`.
+**"built-in native detection did not start"**
+- Restart Discord. If it still fails, run `Install.bat` again.
+- Check `%LOCALAPPDATA%\Vencord\statusFixer-native.log`. It contains the
+  PowerShell or compiler error that prevented the bridge from starting.
+- Windows PowerShell 5.1 and .NET Framework 4.8 are required; both normally ship
+  with Windows 10/11.
 
 **VS Code still wins when Chrome is focused**
 - Make sure Vencord was restarted after installation.
@@ -240,8 +264,9 @@ Logs:
 - Make sure **Use app icons** is enabled.
 - The first time an app is focused, extracting and uploading its icon can take a
   few seconds. Wait for the next status refresh.
-- Check `%APPDATA%\Vencord\statusFixer-icons.json`; a successful upload adds an
-  entry there.
+- Check `%LOCALAPPDATA%\Vencord\statusFixer-icons.json` (or
+  `%APPDATA%\Vencord\statusFixer-icons.json` for the web helper); a successful
+  upload adds an entry there.
 - If `pomf2.lain.la` is unreachable, turn on **Use executable icons** later or
   accept the generated initials / public icon.
 - If executable icons are disabled, common apps use a square public icon; if
@@ -254,7 +279,8 @@ Logs:
 **I don't want app icons uploaded anywhere**
 - Turn off **Use executable icons**. Common apps still use the public icon set;
   other apps get a generated initials icon instead. You can also delete
-  `%APPDATA%\Vencord\statusFixer-icons.json` to remove the cache.
+  `%LOCALAPPDATA%\Vencord\statusFixer-icons.json` and
+  `%APPDATA%\Vencord\statusFixer-icons.json` to remove both caches.
 
 ---
 
@@ -262,14 +288,18 @@ Logs:
 
 1. Disable **StatusFixer** in Vencord settings, or run the Vencord uninstaller
    (Discord → Settings → Vencord → Uninstall).
-2. Stop the helper: run `browser\Stop-Helper.bat` (or delete
-   `StatusFixerHelper.exe` in Task Manager).
-3. Remove the Startup entry:
+2. Desktop detection stops when Discord exits. No separate desktop helper or
+   Startup entry is installed by default.
+3. If you installed the browser helper, stop it with `browser\Stop-Helper.bat`
+   and remove the Startup entry:
    `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\StatusFixerHelper.vbs`
-4. Optionally delete the helper:
+4. Optionally delete the browser helper:
    `%LOCALAPPDATA%\Vencord\bin\StatusFixerHelper.exe`
-5. If you also want to remove the plugin source and icon cache:
+5. If you also want to remove the plugin source, native bridge and icon caches:
    `%LOCALAPPDATA%\Vencord\src\userplugins\statusFixer`
+   `%LOCALAPPDATA%\Vencord\statusFixer`
+   `%LOCALAPPDATA%\Vencord\statusFixer-native.log`
+   `%LOCALAPPDATA%\Vencord\statusFixer-icons.json`
    `%APPDATA%\Vencord\statusFixer-icons.json`
 6. For the browser version, remove the Vencord extension from
    `chrome://extensions` (or `about:debugging` in Firefox).
@@ -282,11 +312,13 @@ Removing Vencord itself removes the plugin and the status.
 
 - This is an unofficial Vencord plugin. Discord generally does not ban for
   Vencord, but use it at your own risk.
-- The helper is a local-only HTTP server on `127.0.0.1`. It never asks for
-  administrator rights. It is kept running by a Startup entry so Discord Web in
-  Chrome can use it; use `browser\Stop-Helper.bat` to stop it.
+- On desktop, StatusFixer runs a hidden PowerShell worker as a child of Discord.
+  It does not open a socket, does not require administrator rights, and exits
+  when Discord exits. The web helper is a separate local-only HTTP server on
+  `127.0.0.1`, only needed for Discord Web in Chrome/Edge/Firefox.
 - Window titles are only sent to Discord if you enable them. The extracted
   executable icon may be uploaded to `pomf2.lain.la` as described above; this can
   be disabled in the settings.
-- The source code is intentionally small and readable; the C# helper is compiled
-  by the installer with the .NET Framework compiler that ships with Windows.
+- The source code is intentionally small and readable; the desktop bridge embeds
+  the C# Win32 code and compiles it with the .NET Framework compiler that ships
+  with Windows. The web helper is compiled by `browser\Install-Helper.bat`.
